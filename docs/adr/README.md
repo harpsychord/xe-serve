@@ -11,3 +11,4 @@ All major architectural choices in `xe-serve` are documented here with hardware 
 | [ADR-005](ADR-005-inkling2-mini-native-nvfp4-mxfp8-dspark.md) | Native `Inkling-2-Mini` Engine (`NVFP4`/`MXFP8` + Looped `AttnRes` + `Rel-Bias` + `DSpark`) | **Implemented (v0.1.0 / v0.2.0)** | **Signed off** |
 | [ADR-006](ADR-006-qwen3-hybrid-gdn-dflash2.md) | Qwen3.5 / Qwen3.8 Hybrid GDN + Full-Attention Engine (`XeBit4`) | **Implemented (v0.1.0 / v0.2.0)** | **Signed off** |
 | [ADR-007](ADR-007-all-models-ceiling-dflash2-xebit3.md) | All-Models Ceiling Push: Target XMX Verify, Native `DFlash-2`, Native `XeBit3`/`XeBit3.6m`, and Lossless Leviathan/Chen `DSpark` | **Implemented (v0.2.0)** | **Signed off** |
+| [ADR-008](ADR-008-kv-prefix-caching-qwen4-hybrid.md) | KV Prefix Caching for the Qwen4-35B-A3B Hybrid Engine (`Full-State Snapshots + Shared Paged KV Pool + Eviction`) | **Accepted** | **Owner review (Harper Sanford)** |
