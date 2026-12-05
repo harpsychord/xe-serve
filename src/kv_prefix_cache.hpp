@@ -16,7 +16,8 @@
 //
 // Division of labor (see ADR-008 §3):
 //   - THIS module owns keying, the bounded pool, LRU eviction, and longest-prefix
-//     lookup. It never interprets engine state.
+//     lookup. It never interprets or frees engine state: insert() hands back the
+//     checkpoints it evicted (or rejected) and the engine frees their handles.
 //   - The ENGINE (qwen4_model.cpp) owns saving/restoring its device state
 //     (GDN S_state, QSA k/v, PLE, MTP, drafter). A checkpoint carries an opaque
 //     state_handle the engine allocates and frees; the cache only holds it.
@@ -86,10 +87,21 @@ public:
     // Record a checkpoint after the engine has prefilled exactly `prefix_tokens`
     // and saved its state into `state_handle`. `token_end` must equal
     // prefix_tokens.size(). Replaces any checkpoint with the same chain hash.
-    void insert(std::vector<int> prefix_tokens, void* state_handle, size_t state_bytes) {
+    // Returns the checkpoints removed by replacement or LRU eviction: the caller
+    // owns the device state and MUST free the returned state_handles (this module
+    // never interprets or frees engine memory).
+    std::vector<KvPrefixCheckpoint> insert(std::vector<int> prefix_tokens, void* state_handle, size_t state_bytes) {
+        std::vector<KvPrefixCheckpoint> evicted;
         std::lock_guard<std::mutex> lk(mu_);
         const int B = cfg_.block_size;
-        if (B <= 0 || prefix_tokens.empty() || prefix_tokens.size() % (size_t)B != 0) return;
+        if (B <= 0 || prefix_tokens.empty() || prefix_tokens.size() % (size_t)B != 0) {
+            // Rejected: hand the state back so the caller can free it.
+            KvPrefixCheckpoint cp;
+            cp.state_handle = state_handle;
+            cp.state_bytes = state_bytes;
+            evicted.push_back(std::move(cp));
+            return evicted;
+        }
 
         uint64_t h = cfg_.model_seed;
         for (size_t off = 0; off < prefix_tokens.size(); off += (size_t)B) {
@@ -102,6 +114,7 @@ public:
         if (existing != by_hash_.end()) {
             cached_tokens_ -= existing->second.token_end;
             lru_.remove(existing->first);
+            evicted.push_back(std::move(existing->second));
             by_hash_.erase(existing);
         }
 
@@ -117,7 +130,8 @@ public:
         lru_.push_front(h);
         cached_tokens_ += token_end;
 
-        evict_if_over_budget();
+        evict_if_over_budget(evicted);
+        return evicted;
     }
 
     size_t cached_tokens() const {
@@ -158,9 +172,10 @@ private:
     void touch(uint64_t h) { lru_.remove(h); lru_.push_front(h); }
 
     // LRU eviction: drop the least-recently-used unpinned checkpoint until under
-    // the token budget. Device-state freeing for evicted handles is the engine's
-    // job (see status note). Stops if everything remaining is pinned.
-    void evict_if_over_budget() {
+    // the token budget. Evicted checkpoints are appended to `evicted` so the
+    // caller (engine side) can free their device state; this module never frees
+    // engine memory. Stops if everything remaining is pinned.
+    void evict_if_over_budget(std::vector<KvPrefixCheckpoint>& evicted) {
         while (cached_tokens_ > cfg_.max_tokens && !lru_.empty()) {
             uint64_t victim = 0;
             bool found = false;
@@ -175,6 +190,7 @@ private:
             if (!found) break; // all remaining are pinned; stop rather than spin
             auto entry = by_hash_.find(victim);
             cached_tokens_ -= entry->second.token_end;
+            evicted.push_back(std::move(entry->second));
             by_hash_.erase(entry);
             lru_.remove(victim);
         }

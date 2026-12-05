@@ -10,6 +10,7 @@
 #include "qwen4_model.hpp"
 #include "qwen4_adaptive_k.hpp"
 #include "qwen4_dflash2.hpp"
+#include "qwen4_kv_cache_mgr.hpp"
 #include "sampler.hpp"
 #include "tokenizer.hpp"
 
@@ -1504,6 +1505,7 @@ public:
     int prefill_chunk_;
     int mtp_k_;
     std::set<int> eos_ids_;
+    xe2::Qwen4KvCacheMgr* kv_ = nullptr; // ADR-008: null = prefix cache off
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Job>> pending_;
@@ -1511,9 +1513,9 @@ public:
     std::thread worker_;
 
     Qwen4BatchScheduler(EngineT& engine, int max_slots, int prefill_chunk, int mtp_k,
-                        const std::set<int>& eos_ids)
+                        const std::set<int>& eos_ids, xe2::Qwen4KvCacheMgr* kv = nullptr)
         : engine_(engine), max_slots_(std::min(max_slots, 8)),
-          prefill_chunk_(prefill_chunk), mtp_k_(mtp_k), eos_ids_(eos_ids) {
+          prefill_chunk_(prefill_chunk), mtp_k_(mtp_k), eos_ids_(eos_ids), kv_(kv) {
         engine_.init_slot_pool(max_slots_);
         worker_ = std::thread([this]() { run_loop(); });
     }
@@ -1646,7 +1648,17 @@ private:
                     free_slots.pop_back();
                     job->t_start = std::chrono::steady_clock::now();
                     try {
-                        engine_.reset_slot(job->slot_id);
+                        engine_.select_slot(job->slot_id);
+                        int start = 0;
+                        if (kv_ && kv_->enabled) {
+                            std::vector<int> toks(job->req.prompt_ids.begin(), job->req.prompt_ids.end());
+                            start = kv_->lookup(toks);
+                            // A full-prompt hit leaves no forward to produce the first token: treat as a miss.
+                            if (start >= (int)toks.size()) start = 0;
+                            if (start > 0 && !kv_->restore(engine_, toks, start)) start = 0; // fail closed
+                        }
+                        if (start == 0) engine_.reset_slot(job->slot_id); // select is a no-op here
+                        job->prefill_pos = start;
                     } catch (...) {
                         free_slots.push_back(job->slot_id);
                         job->finish_with_error(std::current_exception());
@@ -1729,6 +1741,15 @@ private:
                         engine_.mtp_forward(mtp_tok_buf.data(), pos_buf.data(), ch, true, nullptr, false, false);
                     }
                     j->prefill_pos += ch;
+                    // ADR-008 checkpoint: state at boundary q is a pure function of the prefix
+                    // (this chunk's MTP priming has run). Checkpoint once the remaining prompt
+                    // fits in one more chunk — i.e. q is the last non-last boundary (a few extra
+                    // valid checkpoints may fire while decoding interleaves).
+                    if (kv_ && kv_->enabled &&
+                        (j->req.prompt_ids.size() - (size_t)j->prefill_pos) <= (size_t)eff_chunk) {
+                        std::vector<int> toks(j->req.prompt_ids.begin(), j->req.prompt_ids.end());
+                        kv_->checkpoint(engine_, toks, j->prefill_pos);
+                    }
                 }
                 break; // Interleave 1 prefill chunk per decode step so active users get smooth SSE latency!
             }
@@ -1960,8 +1981,25 @@ static int run_qwen4_session(EngineT& engine,
                              const std::set<int>& eos_ids,
                              const xe2::SamplingParams& sp,
                              const std::string& dump_logits_path,
-                             const SessionIO& io = {}) {
-    engine.reset_state();
+                             const SessionIO& io = {},
+                             xe2::Qwen4KvCacheMgr* kv = nullptr) {
+    // ADR-008: try a prefix-cache restore first; fail closed to reset + full prefill.
+    int pos0 = 0;
+    std::vector<int> prompt_i;
+    if (kv && kv->enabled && !prompt.empty()) {
+        prompt_i.assign(prompt.begin(), prompt.end());
+        int hit = kv->lookup(prompt_i);
+        if (hit >= (int)prompt.size()) hit = 0; // full-prompt hit: still need a forward for the first token
+        if (hit > 0) {
+            engine.select_slot(0);
+            if (kv->restore(engine, prompt_i, hit)) pos0 = hit;
+            else engine.reset_state(); // fail closed: neutralize any partial restore
+        } else {
+            engine.reset_state();
+        }
+    } else {
+        engine.reset_state();
+    }
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
     const bool do_sample = (sp.temperature > 0.0f);
@@ -1977,7 +2015,7 @@ static int run_qwen4_session(EngineT& engine,
     std::vector<float> topk_vals((size_t)(1 + std::max(mtp_k, 1)) * 64);
     std::vector<int>   topk_idxs((size_t)(1 + std::max(mtp_k, 1)) * 64);
 
-    int pos = 0;
+    int pos = pos0;
     int first_tok = 0;
     int n_prompt = (int)prompt.size();
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
@@ -2021,6 +2059,12 @@ static int run_qwen4_session(EngineT& engine,
                                /*compute_lm_head=*/false, /*compute_topk=*/false);
         }
         pos += chunk;
+        // ADR-008 checkpoint at the last non-last boundary (see Qwen4KvCacheMgr
+        // for the purity rules; the session loop has no decode interleaving).
+        if (kv && kv->enabled && pos < n_prompt &&
+            ((size_t)n_prompt - (size_t)pos) <= (size_t)prefill_chunk) {
+            kv->checkpoint(engine, prompt_i, pos);
+        }
     }
     auto t_pre1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
@@ -2546,16 +2590,19 @@ template <typename EngineT>
 static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int dflash_k,
                          const std::vector<int>& prompt, int prefill_chunk, int max_tokens, int mtp_k,
                          bool stop_on_eos, const std::set<int>& eos_ids, const xe2::SamplingParams& sp,
-                         const std::string& dump_logits_path, const SessionIO& io = {}) {
+                         const std::string& dump_logits_path, const SessionIO& io = {},
+                         xe2::Qwen4KvCacheMgr* kv = nullptr) {
     // CLI fails closed in run_main if --dflash has sampled top_k outside 1..64.
     // For HTTP requests (io.quiet) where OpenAI clients omit top_k (top_k == 0), fall back cleanly to non-spec decode.
     const bool http_unsupp_topk = io.quiet && sp.temperature > 0.0f && (sp.top_k < 1 || sp.top_k > 64);
     if (dflash && !http_unsupp_topk) {
+        // ADR-008: the DFlash-2 drafter context is NOT snapshotted — the cache never
+        // applies on this path (kv is intentionally not forwarded).
         return run_qwen4_dflash2_session(engine, *dflash, prompt, prefill_chunk, max_tokens, dflash_k,
                                          stop_on_eos, eos_ids, sp, dump_logits_path, io);
     }
     return run_qwen4_session(engine, prompt, prefill_chunk, max_tokens, mtp_k, stop_on_eos, eos_ids, sp,
-                             dump_logits_path, io);
+                             dump_logits_path, io, kv);
 }
 
 static void print_usage() {
@@ -2564,7 +2611,7 @@ static void print_usage() {
         "Usage:\n"
         "  xe-serve --list-devices\n"
         "  xe-serve [serve] --model <dir> [--serve] [--host 127.0.0.1] [--port 8000] [--served-model-name <id>]\n"
-        "           [--kernels <dir>] [--device 0] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
+        "           [--kernels <dir>] [--device 0] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared] [--kv-pool-tokens N]\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash <qwen4_drafter_dir> [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE only)\n"
         "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--no-think]\n"
@@ -2615,6 +2662,7 @@ static int run_main(int argc, char** argv) {
     bool set_draft_k = false;
     int bench_depth = 0;
     int prefill_chunk = 0;
+    int kv_pool_tokens = 0;
     bool serve_mode = false;
     bool no_graph = false;
     bool verify_w4a8 = false;
@@ -2686,6 +2734,7 @@ static int run_main(int argc, char** argv) {
         else if (a == "--dpas-m1") dpas_m1 = true;
         else if (a == "--bench-depth") bench_depth = parse_int(a, next_val(a, i));
         else if (a == "--prefill-chunk") prefill_chunk = parse_int(a, next_val(a, i));
+        else if (a == "--kv-pool-tokens") kv_pool_tokens = parse_int(a, next_val(a, i));
         else if (a == "--kv-dtype") kv_dtype_str = next_val(a, i);
         else if (a == "--prompt-ids") prompt_csv = next_val(a, i);
         else if (a == "--prompt-file") prompt_file = next_val(a, i);
@@ -2713,6 +2762,9 @@ static int run_main(int argc, char** argv) {
     if (dspark_k < 0) throw std::runtime_error("--dspark must be >= 0");
     if (bench_depth < 0) throw std::runtime_error("--bench-depth must be >= 0");
     if (prefill_chunk < 0 || prefill_chunk > 2048) throw std::runtime_error("--prefill-chunk must be in 0..2048 (0 = auto)");
+    if (kv_pool_tokens < 0) throw std::runtime_error("--kv-pool-tokens must be >= 0");
+    if (kv_pool_tokens > 0 && !serve_mode)
+        std::fprintf(stderr, "[kv-cache] --kv-pool-tokens applies to --serve mode only; ignored.\n");
     if (mtp_k < 0 || mtp_k > 7) throw std::runtime_error("--mtp-k must be in 0..7");
     if (dflash_k < 1 || dflash_k > 7) throw std::runtime_error("--dflash-k must be in 1..7");
     if (set_dflash_k && dflash_dir.empty()) throw std::runtime_error("--dflash-k needs --dflash <drafter_dir>");
@@ -2920,6 +2972,17 @@ static int run_main(int argc, char** argv) {
         int chunk = (prefill_chunk > 0) ? prefill_chunk : 1024;
         xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, std::max(chunk, 1024));
         if (no_graph) tp_engine.set_use_graph_replay(false);
+        // ADR-008: bounded prefix-cache pool (0 = off). Checkpoint boundaries are
+        // multiples of the prefill chunk, which must therefore be 64-aligned.
+        xe2::Qwen4KvCacheMgr kv_mgr;
+        {
+            size_t pool = (size_t)kv_pool_tokens;
+            if (pool > 0 && (chunk % 64) != 0) {
+                std::fprintf(stderr, "[kv-cache] WARNING: --kv-pool-tokens requires a prefill chunk that is a multiple of 64 (got %d); cache disabled\n", chunk);
+                pool = 0;
+            }
+            kv_mgr.init(tp_size, pool, std::hash<std::string>{}(model_dir));
+        }
         std::unique_ptr<xe2::Qwen4DFlash2Drafter> dflash;
         if (!dflash_dir.empty()) {
             dflash = std::make_unique<xe2::Qwen4DFlash2Drafter>(*tp_engine.ranks_[0], kernel_dir, dflash_dir, model_dir,
@@ -2939,7 +3002,7 @@ static int run_main(int argc, char** argv) {
             hcfg.default_sampling = sp;
             hcfg.default_thinking = enable_thinking;
             if (max_concurrent > 1) {
-                Qwen4BatchScheduler<xe2::Qwen4TPGroup> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids);
+                Qwen4BatchScheduler<xe2::Qwen4TPGroup> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids, &kv_mgr);
                 return run_openai_http_server(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });
@@ -2949,7 +3012,7 @@ static int run_main(int argc, char** argv) {
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
                 run_qwen4_any(tp_engine, dflash.get(), dflash_k, req.prompt_ids, chunk, req.max_tokens,
-                              mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                              mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &kv_mgr);
                 return st;
             });
         }
@@ -3033,6 +3096,17 @@ static int run_main(int argc, char** argv) {
         int chunk = (prefill_chunk > 0) ? prefill_chunk : 1024;
         xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, std::max(chunk, 1024));
         if (no_graph) engine.use_graph_replay_ = false;
+        // ADR-008: bounded prefix-cache pool (0 = off). Checkpoint boundaries are
+        // multiples of the prefill chunk, which must therefore be 64-aligned.
+        xe2::Qwen4KvCacheMgr kv_mgr;
+        {
+            size_t pool = (size_t)kv_pool_tokens;
+            if (pool > 0 && (chunk % 64) != 0) {
+                std::fprintf(stderr, "[kv-cache] WARNING: --kv-pool-tokens requires a prefill chunk that is a multiple of 64 (got %d); cache disabled\n", chunk);
+                pool = 0;
+            }
+            kv_mgr.init(1, pool, std::hash<std::string>{}(model_dir));
+        }
         std::unique_ptr<xe2::Qwen4DFlash2Drafter> dflash;
         if (!dflash_dir.empty()) {
             dflash = std::make_unique<xe2::Qwen4DFlash2Drafter>(engine, kernel_dir, dflash_dir, model_dir, dflash_vocab_map);
@@ -3041,7 +3115,7 @@ static int run_main(int argc, char** argv) {
             auto hcfg = make_http_cfg();
             hcfg.max_concurrent = max_concurrent;
             if (max_concurrent > 1) {
-                Qwen4BatchScheduler<xe2::Qwen4Engine> sched(engine, max_concurrent, chunk, mtp_k, eos_ids);
+                Qwen4BatchScheduler<xe2::Qwen4Engine> sched(engine, max_concurrent, chunk, mtp_k, eos_ids, &kv_mgr);
                 return run_openai_http_server(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });
@@ -3051,7 +3125,7 @@ static int run_main(int argc, char** argv) {
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
                 run_qwen4_any(engine, dflash.get(), dflash_k, req.prompt_ids, chunk, req.max_tokens,
-                              mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                              mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &kv_mgr);
                 return st;
             });
         }

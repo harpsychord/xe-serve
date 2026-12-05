@@ -1306,6 +1306,130 @@ void Qwen4Engine::reset_state() {
     imm_dirty_ = false;
 }
 
+// ---------------------------------------------------------------------------
+// ADR-008 prefix snapshot save/restore.
+//
+// The snapshot block layout comes from qwen4_state_snapshot.hpp (single source
+// of truth). What is NOT snapshotted, and why (verified against the kernels and
+// the forward/commit paths on 2026-12-05):
+//   - GDN raw_qkv_save / ab_save: verify-path scratch. They are written only
+//     when save_flag=1 (a verify forward) and are always overwritten by the next
+//     verify forward before commit_verify reads them. Never read across a state
+//     restore.
+//   - All activation scratch (d_* buffers): recomputed by every forward.
+//   - k_cache/v_cache/idx_k_pool rows at or past the prefix: never read (causal
+//     position masking), the same stale-row invariant reset_state already relies on.
+//   - The DFlash-2 drafter: not covered; the cache wiring skips DFlash-2 sessions.
+//
+// Bit-exactness notes: checkpoint boundaries are multiples of the prefill chunk
+// (64-aligned), so the GDN WY 64-token sub-chunk grouping and the MTP priming
+// sequence after a restore are identical to a full recompute. MTP priming runs
+// only after NON-LAST prefill chunks (the last one consumes the generated first
+// token), so checkpoints are taken there: MTP state is then a pure function of
+// the prefix. Restoring stale MTP rows can only cost draft acceptance, never
+// tokens (verification is exact).
+// ---------------------------------------------------------------------------
+
+Qwen4SnapshotDims Qwen4Engine::snapshot_dims() const {
+    Qwen4SnapshotDims d;
+    d.num_layers       = cfg_.num_layers;
+    d.has_mtp          = cfg_.has_mtp && tp_rank_ == 0; // MTP state exists on rank 0 only
+    d.max_seq          = max_seq_;
+    d.gdn_hk_local     = gdn_hk_local_;
+    d.gdn_hv_local     = gdn_hv_local_;
+    d.qsa_hkv_local    = qsa_hkv_local_;
+    d.head_dim         = cfg_.head_dim;
+    d.num_kv_heads     = cfg_.num_kv_heads;
+    d.max_decode_batch = max_decode_batch_;
+    d.ple_layer_idx    = cfg_.ple_layer_idx;
+    return d;
+}
+
+std::vector<Qwen4SnapshotSegment> Qwen4Engine::snapshot_segments(int L) const {
+    if (L <= 0 || L > max_seq_) throw std::runtime_error("snapshot_segments: L out of range");
+    if (layers_.empty() || (int)layers_.size() != cfg_.num_layers)
+        throw std::runtime_error("snapshot_segments: engine not initialized");
+    const Qwen4SnapshotDims d = snapshot_dims();
+    std::vector<uint8_t> il((size_t)d.num_layers, 0), ip((size_t)d.num_layers, 0);
+    for (int l = 0; l < d.num_layers; ++l) {
+        il[l] = layers_[(size_t)l].is_linear ? 1 : 0;
+        ip[l] = layers_[(size_t)l].has_ple ? 1 : 0;
+    }
+    return qwen4_snapshot_layout(d, (size_t)L, il, ip);
+}
+
+// Resolves a layout segment to its live device buffer (snapshot source on save,
+// restore destination on restore — the same buffers in both directions).
+static void* q4_snap_buffer(const Qwen4Engine& eng, const Qwen4SnapshotSegment& s) {
+    void* p = nullptr;
+    if (s.kind == kSnapMtpH) {
+        p = eng.d_mtp_h_;
+    } else if (s.layer == eng.cfg_.num_layers) {
+        switch (s.kind) {
+            case kSnapKCache:      p = eng.mtp_layer_.k_cache; break;
+            case kSnapVCache:      p = eng.mtp_layer_.v_cache; break;
+            case kSnapIdxKPool:    p = eng.mtp_layer_.idx_k_pool; break;
+            case kSnapIdxRawKRing: p = eng.mtp_layer_.idx_raw_k_ring; break;
+            default: break;
+        }
+    } else {
+        if (s.layer < 0 || s.layer >= (int)eng.layers_.size())
+            throw std::runtime_error("q4_snap_buffer: segment layer out of range");
+        const Q4LayerWeights& lw = eng.layers_[(size_t)s.layer];
+        switch (s.kind) {
+            case kSnapSState:      p = lw.S_state; break;
+            case kSnapConvRing:    p = lw.conv_ring; break;
+            case kSnapKCache:      p = lw.k_cache; break;
+            case kSnapVCache:      p = lw.v_cache; break;
+            case kSnapIdxKPool:    p = lw.idx_k_pool; break;
+            case kSnapIdxRawKRing: p = lw.idx_raw_k_ring; break;
+            case kSnapPleConvRing: p = lw.ple_conv_ring; break;
+            default: break;
+        }
+    }
+    if (!p) throw std::runtime_error("q4_snap_buffer: null buffer for segment");
+    return p;
+}
+
+size_t Qwen4Engine::prefix_state_bytes(int L) const {
+    const auto segs = snapshot_segments(L);
+    if (segs.empty()) return 0;
+    const Qwen4SnapshotSegment& last = segs.back();
+    return last.offset + last.bytes;
+}
+
+void* Qwen4Engine::save_prefix_state(int L) {
+    const auto segs = snapshot_segments(L);
+    if (segs.empty()) throw std::runtime_error("save_prefix_state: empty snapshot");
+    l0_.sync(); // every outstanding state write (incl. deferred commits) must complete first
+    size_t total = 0;
+    {
+        const Qwen4SnapshotSegment& last = segs.back();
+        total = last.offset + last.bytes;
+    }
+    void* block = l0_.alloc_device(total);
+    char* base = static_cast<char*>(block);
+    for (const auto& s : segs) {
+        void* src = q4_snap_buffer(*this, s);
+        l0_.d2d(base + s.offset, src, s.bytes);
+    }
+    l0_.sync(); // the block must be complete before the cache can expose it
+    return block;
+}
+
+void Qwen4Engine::restore_prefix_state(const void* block, int L) {
+    if (!block) throw std::runtime_error("restore_prefix_state: null block");
+    const auto segs = snapshot_segments(L);
+    if (segs.empty()) throw std::runtime_error("restore_prefix_state: empty snapshot");
+    l0_.sync();
+    const char* base = static_cast<const char*>(block);
+    for (const auto& s : segs) {
+        void* dst = q4_snap_buffer(*this, s);
+        l0_.d2d(dst, base + s.offset, s.bytes);
+    }
+    l0_.sync();
+}
+
 void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist) {
     l0_.wait_submission(stage_seq_); // a deferred commit graph still reads h_pos_stage_
     // Ensure token_history_ holds [0 .. pos0 + M - 1]

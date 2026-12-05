@@ -7,6 +7,7 @@
 
 #include "l0_runtime.hpp"
 #include "qwen4_ngram.hpp"
+#include "qwen4_state_snapshot.hpp"
 #include "safetensors.hpp"
 #include <cstdint>
 #include <memory>
@@ -557,6 +558,15 @@ public:
     void reset_tp_sync_state();
 
     void reset_state();
+    // ADR-008 prefix snapshot: save/restore the FULL restorable hybrid state at a
+    // prefix boundary L (see qwen4_state_snapshot.hpp for the block layout).
+    // Both operate on the currently selected slot's live buffers (caller selects
+    // the slot first); restoring the host-side token_history_ is the caller's job.
+    // Each syncs the device queue before and after copying. Fail-closed: they
+    // throw rather than produce a partial snapshot.
+    size_t prefix_state_bytes(int L) const;
+    void* save_prefix_state(int L);
+    void restore_prefix_state(const void* block, int L);
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
@@ -604,6 +614,8 @@ public:
     std::vector<int> dflash_tap_slot_; // [num_layers]: slot copied after layer l's attention HC, -1 = none
 
 private:
+    Qwen4SnapshotDims snapshot_dims() const;
+    std::vector<Qwen4SnapshotSegment> snapshot_segments(int L) const;
     void load_kernels(const std::string& kernel_dir);
     void load_config_and_weights(const std::string& model_dir, const std::string& ngram_path, const SafetensorsStore* shared_st = nullptr);
     void alloc_scratch_and_kv();

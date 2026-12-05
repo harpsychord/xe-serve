@@ -53,6 +53,7 @@ public:
     std::unordered_map<ze_kernel_handle_t, std::string> kernel_names_;
     std::vector<void*> device_allocs_;
     std::vector<void*> host_allocs_;
+    std::unordered_map<void*, size_t> device_alloc_sizes_; // base ptr -> requested bytes (for free_device accounting)
 
     // Zero-skew GPU kernel timestamp profiler (enabled via XE_SERVE_TS_PROFILE=1)
     bool ts_enabled_ = false;
@@ -87,6 +88,10 @@ public:
     void* alloc_device(size_t bytes, size_t align = 64);
     void* alloc_device_peer(size_t bytes, size_t align = 64); // peer-written: UNCOMPRESSED unless XE_UNCOMPRESSED=none
     void* alloc_host(size_t bytes, size_t align = 64);
+    // Frees a pointer returned by alloc_device/alloc_host (ADR-008: prefix-cache eviction
+    // returns snapshot blocks to the driver). Bookkeeping counters are updated.
+    void free_device(void* ptr);
+    void free_host(void* ptr);
 
     void h2d(void* dst_dev, const void* src_host, size_t bytes);
     void d2h(void* dst_host, const void* src_dev, size_t bytes);

@@ -426,6 +426,7 @@ void* L0Runtime::alloc_device_impl(size_t bytes, size_t align, bool uncompressed
     void* ptr = nullptr;
     ze_check(zeMemAllocDevice(context_, &ddesc, bytes, align, device_, &ptr), "zeMemAllocDevice");
     device_allocs_.push_back(ptr);
+    device_alloc_sizes_[ptr] = bytes;
     alloc_device_bytes_ += bytes;
     return ptr;
 }
@@ -437,6 +438,22 @@ void* L0Runtime::alloc_host(size_t bytes, size_t align) {
     ze_check(zeMemAllocHost(context_, &hdesc, bytes, align, &ptr), "zeMemAllocHost");
     host_allocs_.push_back(ptr);
     return ptr;
+}
+
+void L0Runtime::free_device(void* ptr) {
+    if (!ptr) return;
+    auto it = device_alloc_sizes_.find(ptr);
+    size_t bytes = (it != device_alloc_sizes_.end()) ? it->second : 0;
+    ze_check(zeMemFree(context_, ptr), "zeMemFree");
+    device_allocs_.erase(std::remove(device_allocs_.begin(), device_allocs_.end(), ptr), device_allocs_.end());
+    device_alloc_sizes_.erase(it);
+    if (bytes && alloc_device_bytes_ >= bytes) alloc_device_bytes_ -= bytes;
+}
+
+void L0Runtime::free_host(void* ptr) {
+    if (!ptr) return;
+    ze_check(zeMemFree(context_, ptr), "zeMemFree");
+    host_allocs_.erase(std::remove(host_allocs_.begin(), host_allocs_.end(), ptr), host_allocs_.end());
 }
 
 void L0Runtime::h2d(void* dst_dev, const void* src_host, size_t bytes) {
