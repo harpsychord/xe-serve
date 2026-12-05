@@ -2,6 +2,7 @@
 
 - **Status:** Accepted — owner review (Harper Sanford), 2026-12-04
 - **Date:** 2026-12-04
+- **Last updated:** 2026-12-05
 - **Scope:** Qwen4-35B-A3B hybrid engine on Intel Xe2. Cross-request reuse of prefill state for the stateless `/v1/chat/completions` API (prefix caching), with a bounded shared KV pool and eviction.
 - **Basis:** `KV_PREFILL_CACHING_REVIEW.md` (repo root, 2026-12-04), which this ADR derives from. Source claims cite the files read (`[code]`); design choices are marked `[inferred]`; items needing confirmation are marked `[open]`.
 
@@ -89,8 +90,7 @@ a block a running job is actively using; a pinned/in-use count guards this. `[in
 - `reset_state` / `reset_slot` → a restore-from-cache path that selects the cached prefix state
   instead of zeroing.
 - The chunked `forward_batch` prefill loops → skip the cached prefix, prefill only the suffix.
-- `Qwen4BatchScheduler` → the cache is shared across slots and must be slot- and TP-rank-aware (TP
-  shards KV per rank).
+- `Qwen4BatchScheduler` → the cache is shared across slots and must be slot-aware.
 - Paged `hf_tq_*` kernels (`kernels/hf_int4_kernels.cl`) → wire them in only if the shared-pool
   design needs paged KV. They exist but are not referenced by any C++ engine today. `[code: grep]`
 
@@ -117,7 +117,6 @@ The project enforces strict bit-exactness (greedy `ndiff=0`, `KL=0`). Therefore:
   to its own full recompute.
 - **Eviction:** force eviction, then re-request → still correct.
 - **Concurrency:** multiple simultaneous jobs sharing a prefix.
-- **TP=2:** cache correctness across ranks.
 
 ---
 
@@ -128,6 +127,7 @@ The project enforces strict bit-exactness (greedy `ndiff=0`, `KL=0`). Therefore:
 - Persistent KV to NVMe across restarts (Option C).
 - Extending the cache to the other engines (dense `LlamaDenseEngine`, Gemma-4, Qwen3-hybrid). This
   design is Qwen4-specific; the keying and pool/eviction concepts may generalize later.
+- Tensor parallelism (multi-rank). This effort targets single-card (TP=1) delivery and verification only.
 
 ---
 
