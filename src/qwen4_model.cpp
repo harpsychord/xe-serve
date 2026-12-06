@@ -1932,6 +1932,8 @@ std::shared_ptr<Q4PrefixEntry> Qwen4Engine::capture_prefix_entry(const std::vect
     auto entry = std::make_shared<Q4PrefixEntry>();
     entry->tokens = tokens;
     entry->has_mtp = (include_mtp && cfg_.has_mtp);
+    // Namespace the entry by the position path the capturing run used (see Q4PrefixEntry::mrope_active).
+    entry->mrope_active = vision_ctx_.active();
     entry->ranks.resize(1);
     entry->ranks[0] = capture_rank_snapshot((int)tokens.size(), include_mtp);
     entry->recompute_bytes();
@@ -3994,6 +3996,7 @@ std::shared_ptr<Q4PrefixEntry> Qwen4TPGroup::capture_prefix_entry(const std::vec
     auto entry = std::make_shared<Q4PrefixEntry>();
     entry->tokens = tokens;
     entry->has_mtp = (include_mtp && cfg_.has_mtp);
+    entry->mrope_active = ranks_.empty() ? false : ranks_[0]->vision_context_active();
     entry->ranks.resize((size_t)tp_size_);
     std::vector<std::thread> ths;
     std::vector<std::exception_ptr> errs((size_t)tp_size_);

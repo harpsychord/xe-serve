@@ -1112,6 +1112,21 @@ struct PrepError {
 // of the full prompt; when it does not (other templates), there is no boundary to hand out and this
 // returns 0. The engine splits every prefill of the prompt there (qwen4_prefix_cache.hpp), so requests
 // that share the block but differ in the user turn restore the Tier-2 prefix-cache state at the split.
+// Index of the first <|image_pad|> token in a rendered prompt, or -1 when the request carries no
+// image. A multimodal request may only reuse or store prefix-cache state at a prefix ending at or
+// before this index: everything up to it was computed without any vision embedding. Returns 0 when
+// the request declares images but no placeholder can be resolved, which fails closed.
+static int first_image_token_pos(const Tokenizer& tok, const std::vector<RequestImage>& images,
+                                 const std::vector<int32_t>& ids) {
+    if (images.empty()) return -1;
+    const int32_t pad = tok.token_to_id("<|image_pad|>");
+    if (pad < 0) return 0;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (ids[i] == pad) return (int)i;
+    }
+    return 0;
+}
+
 static int chat_system_prefix_tokens(const Tokenizer& tok, const std::string& model_family,
                                      const std::vector<ChatMessage>& msgs, const ChatTemplateOptions& opt,
                                      const std::vector<int32_t>& full_ids) {
@@ -1218,6 +1233,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             return false;
         }
     }
+    greq.first_image_pos = first_image_token_pos(tok, greq.images, greq.prompt_ids);
     if (greq.prompt_ids.empty() && !allow_empty_prompt) {
         e.message = "Prompt encoded to 0 tokens";
         return false;

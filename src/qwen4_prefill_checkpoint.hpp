@@ -2,6 +2,8 @@
 
 #include "qwen4_prefix_cache.hpp"
 
+#include <limits>
+
 namespace xe2 {
 
 // At least one token must be forwarded after restoring a strict prefix to produce fresh
@@ -23,10 +25,17 @@ class Q4PrefillCheckpoint {
     }
 
 public:
-    Q4PrefillCheckpoint(Q4PrefixCache* cache, const std::vector<int>& prompt, int cached_tokens)
+    // `vision_limit` is the position of the first <|image_pad|> token for a multimodal request
+    // (INT_MAX when it carries no image). A snapshot may only be stored at or before it: state at or
+    // after an image token carries that image's vision embeddings and must never be reused.
+    Q4PrefillCheckpoint(Q4PrefixCache* cache, const std::vector<int>& prompt, int cached_tokens,
+                        int vision_limit = std::numeric_limits<int>::max())
         : cache_(cache), prompt_(prompt) {
         const int length = static_cast<int>(prompt.size());
-        if (cache_ && cache_->should_save(length, cached_tokens)) position_ = length >= 33 ? length - 1 : length;
+        if (cache_ && cache_->should_save(length, cached_tokens)) {
+            position_ = length >= 33 ? length - 1 : length;
+            if (position_ > vision_limit) position_ = 0;
+        }
     }
 
     int chunk_size(int pos, int limit) const {

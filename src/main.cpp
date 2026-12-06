@@ -1856,11 +1856,19 @@ private:
                     pending_.pop_front();
                     const bool want_mtp = (!job->req.structured && !job->req.sampling.reports_logprobs() && active.empty() && mtp_k_ > 0 && engine_.cfg_.has_mtp);
                     const bool has_vis = !job->req.images.empty();
-                    const bool pc_on = (!has_vis && prefix_cache_ != nullptr && prefix_cache_->enabled());
+                    // Tier-1 live-slot reuse stays closed to multimodal requests: a live slot's committed
+                    // sequence includes the image run, two different images of one size render to the same
+                    // token ids, and a slot cannot be rewound to before the image. Tier-2 is available to
+                    // them, bounded by the first image token.
+                    const bool cache_usable = (prefix_cache_ != nullptr && prefix_cache_->enabled());
+                    const bool tier1_ok = (!has_vis && cache_usable);
+                    const bool tier2_ok = cache_usable;
+                    const int vis_limit = (job->req.first_image_pos < 0)
+                                              ? std::numeric_limits<int>::max() : job->req.first_image_pos;
 
                     int best_live_idx = -1;
                     int best_live_len = 0;
-                    if (pc_on) {
+                    if (tier1_ok) {
                         for (size_t fi = 0; fi < free_slots.size(); ++fi) {
                             int sid = free_slots[fi];
                             int mlen = slot_live_[(size_t)sid].match_strict_prefix(job->req.prompt_ids, want_mtp, false);
@@ -1873,9 +1881,10 @@ private:
 
                     std::shared_ptr<const xe2::Q4PrefixEntry> snap;
                     int snap_len = 0;
-                    if (pc_on) {
+                    if (tier2_ok) {
                         snap = prefix_cache_->find_best(job->req.prompt_ids, want_mtp, false,
-                                                        q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens));
+                                                        q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens),
+                                                        vis_limit, has_vis);
                         if (snap) snap_len = (int)snap->tokens.size();
                     }
 
@@ -1883,10 +1892,10 @@ private:
                     bool use_live = (best_live_idx >= 0 && best_live_len >= snap_len && best_live_len > 0);
                     if (use_live) {
                         chosen_fi = best_live_idx;
-                    } else if (active.empty() && !pc_on) {
+                    } else if (active.empty() && !cache_usable) {
                         auto it0 = std::find(free_slots.begin(), free_slots.end(), 0);
                         if (it0 != free_slots.end()) chosen_fi = (int)(it0 - free_slots.begin());
-                    } else if (pc_on) {
+                    } else if (cache_usable) {
                         uint64_t best_tick = UINT64_MAX;
                         for (size_t fi = 0; fi < free_slots.size(); ++fi) {
                             int sid = free_slots[fi];
@@ -1918,7 +1927,7 @@ private:
                             engine_.reset_slot(job->slot_id);
                             job->prefill_pos = 0;
                             job->cached_tokens = 0;
-                            if (pc_on) {
+                            if (cache_usable) {
                                 job->prefix_result = PrefixCacheResult::Miss;
                                 prefix_cache_->misses += 1;
                             }
@@ -1946,8 +1955,8 @@ private:
                     if (job->req.on_start) job->req.on_start();
                     job->mtp_ready = want_mtp;
                     job->tier2 = xe2::Tier2CheckpointPlan::make(
-                        pc_on ? prefix_cache_ : nullptr, (int)job->req.prompt_ids.size(), job->cached_tokens,
-                        job->req.system_prefix_tokens);
+                        tier2_ok ? prefix_cache_ : nullptr, (int)job->req.prompt_ids.size(), job->cached_tokens,
+                        job->req.system_prefix_tokens, job->req.first_image_pos);
                     active.push_back(job);
                     if (active.size() > 1) {
                         for (auto& a : active) a->mtp_ready = false;
@@ -1980,8 +1989,9 @@ private:
                 int n_prompt = (int)j->req.prompt_ids.size();
                 int eff_chunk = has_decoding ? std::min(prefill_chunk_, 512) : prefill_chunk_;
                 const xe2::Q4PrefillCheckpoint checkpoint(
-                    (!j->vision_ctx.active() && j->tier2.system_len == 0) ? prefix_cache_ : nullptr,
-                    j->req.prompt_ids, j->cached_tokens);
+                    (j->tier2.system_len == 0) ? prefix_cache_ : nullptr,
+                    j->req.prompt_ids, j->cached_tokens,
+                    (j->req.first_image_pos < 0) ? std::numeric_limits<int>::max() : j->req.first_image_pos);
                 int ch = (j->tier2.system_len > 0)
                     ? j->tier2.clamp_chunk_end(j->prefill_pos, std::min(eff_chunk, n_prompt - j->prefill_pos))
                     : checkpoint.chunk_size(j->prefill_pos, eff_chunk);
@@ -2024,15 +2034,19 @@ private:
                     j->completion_tokens = 1;
                     bool eos = (j->req.stop_on_eos && eos_ids_.count(first_tok) > 0);
                     bool keep = !eos && j->enqueue_token(first_tok);
-                    if (!j->vision_ctx.active()) {
+                    const bool jvis = j->vision_ctx.active();
+                    if (!jvis) {
                         auto& sl = slot_live_[(size_t)j->slot_id];
                         sl.tokens = j->req.prompt_ids;
                         sl.has_mtp = j->mtp_ready;
                         sl.has_dflash = false;
                         sl.valid = true;
                         sl.last_used_tick = ++slot_tick_;
+                    }
+                    // Tier-2 end-of-prompt snapshot: both modes, bounded by the first image token.
+                    if (prefix_cache_ && prefix_cache_->enabled()) {
                         if (j->tier2.system_len > 0) {
-                            if (prefix_cache_ && prefix_cache_->should_save(n_prompt, j->cached_tokens) && j->tier2.keep_end_entry(n_prompt) &&
+                            if (prefix_cache_->should_save(n_prompt, j->cached_tokens) && j->tier2.keep_end_entry(n_prompt) &&
                                 engine_.prefix_snapshot_bytes(n_prompt, j->mtp_ready) <= prefix_cache_->max_bytes()) {
                                 try {
                                     auto entry = engine_.capture_prefix_entry(j->req.prompt_ids, j->mtp_ready);
@@ -2057,8 +2071,9 @@ private:
                         engine_.mtp_forward(mtp_tok_buf.data(), pos_buf.data(), ch, true, nullptr, false, false);
                     }
                     // Mid-prompt checkpoint at the end of this non-last chunk (system boundary / rung / tail).
-                    // Skipped when vision is active so multimodal prompts never alias text prefixes.
-                    if (!j->vision_ctx.active()) {
+                    // Bounded by the first image token through Tier2CheckpointPlan::vision_limit, so a
+                    // multimodal request can only ever store state computed before any vision embedding.
+                    {
                         const int take = j->tier2.checkpoint_len(j->prefill_pos + ch, eff_chunk);
                         if (take > 0 && prefix_cache_ && prefix_cache_->len_possible(take, j->mtp_ready, false) &&
                             engine_.prefix_snapshot_bytes(take, j->mtp_ready) <= prefix_cache_->max_bytes()) {
@@ -2338,16 +2353,24 @@ static int run_qwen4_session(EngineT& engine,
                              xe2::Q4PrefixCache* prefix_cache = nullptr,
                              xe2::Q4LiveSlotState* live_state = nullptr,
                              const xe2::Qwen4VisionContext* vision_ctx = nullptr,
-                             int system_prefix_tokens = 0) {
+                             int system_prefix_tokens = 0, int first_image_pos = -1) {
     if (io.structured || sp.reports_logprobs()) mtp_k = 0;
     const bool use_mtp_early = (mtp_k > 0 && engine.cfg_.has_mtp);
     const bool has_vision = (vision_ctx != nullptr && vision_ctx->active());
     const int n_prompt = (int)prompt.size();
+    const int vis_limit = (first_image_pos < 0) ? std::numeric_limits<int>::max() : first_image_pos;
     int cached_tokens = 0;
-    const bool pc_on = (!has_vision && prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
-    if (pc_on) {
-        int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false) : 0;
-        auto snap = prefix_cache->find_best(prompt, use_mtp_early, false, q4_request_split(prompt, system_prefix_tokens));
+    // Tier-1 live-slot reuse stays closed to multimodal requests: a live slot's committed sequence
+    // includes the image run, two different images of one size render to identical token ids, and a
+    // slot cannot be rewound to before the image. Tier-2 is available to them, bounded by the first
+    // image token (find_best max_len and Tier2CheckpointPlan::vision_limit).
+    const bool cache_usable = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
+    const bool tier1_ok = (!has_vision && cache_usable);
+    const bool tier2_ok = cache_usable;
+    if (tier2_ok) {
+        const int live_len = (tier1_ok && live_state) ? live_state->match_strict_prefix(prompt, use_mtp_early, false) : 0;
+        auto snap = prefix_cache->find_best(prompt, use_mtp_early, false,
+                                            q4_request_split(prompt, system_prefix_tokens), vis_limit, has_vision);
         int snap_len = snap ? (int)snap->tokens.size() : 0;
         if (live_len >= snap_len && live_len > 0) {
             if (io.stats) io.stats->prefix_result = PrefixCacheResult::Live;
@@ -2370,9 +2393,9 @@ static int run_qwen4_session(EngineT& engine,
     }
     if (has_vision) engine.set_vision_context(*vision_ctx);
     // Chunk split + mid-prompt checkpoints of this prefill (bit-exact only on a chunk end: see the header).
-    // pc_on is false when has_vision is true, so multimodal prompts never create or restore Tier-2 snapshots.
+    // A multimodal request participates, but nothing may be stored or restored past its first image token.
     xe2::Tier2CheckpointPlan plan = xe2::Tier2CheckpointPlan::make(
-        pc_on ? prefix_cache : nullptr, n_prompt, cached_tokens, system_prefix_tokens);
+        tier2_ok ? prefix_cache : nullptr, n_prompt, cached_tokens, system_prefix_tokens, first_image_pos);
     if (live_state) live_state->invalidate();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
@@ -2393,7 +2416,8 @@ static int run_qwen4_session(EngineT& engine,
     int first_tok = 0;
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     std::vector<int> mtp_tok_buf(std::max(prefill_chunk, 16));
-    const xe2::Q4PrefillCheckpoint checkpoint((pc_on && plan.system_len == 0) ? prefix_cache : nullptr, prompt, cached_tokens);
+    const xe2::Q4PrefillCheckpoint checkpoint((tier2_ok && plan.system_len == 0) ? prefix_cache : nullptr,
+                                              prompt, cached_tokens, vis_limit);
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
         const int chunk = (plan.system_len > 0)
@@ -2434,7 +2458,7 @@ static int run_qwen4_session(EngineT& engine,
                                /*from_target_h=*/true, nullptr,
                                /*compute_lm_head=*/false, /*compute_topk=*/false);
         }
-        if (!is_last && pc_on) {
+        if (!is_last && tier2_ok) {
             put_midprompt_snapshot(*prefix_cache, engine, plan, prompt, pos + chunk, prefill_chunk, use_mtp);
         }
         pos += chunk;
@@ -2463,13 +2487,13 @@ static int run_qwen4_session(EngineT& engine,
     double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
     bool hit_eos = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos, sampler.logprobs(sp));
-    if (live_state && pc_on) {
+    if (live_state && tier1_ok) {
         live_state->tokens = prompt;
         live_state->has_mtp = use_mtp;
         live_state->has_dflash = false;
         live_state->valid = true;
     }
-    if (pc_on && plan.system_len > 0 && prefix_cache->should_save(n_prompt, cached_tokens) && plan.keep_end_entry(n_prompt) &&
+    if (tier2_ok && plan.system_len > 0 && prefix_cache->should_save(n_prompt, cached_tokens) && plan.keep_end_entry(n_prompt) &&
         engine.prefix_snapshot_bytes(n_prompt, use_mtp) <= prefix_cache->max_bytes()) {
         try {
             auto entry = engine.capture_prefix_entry(prompt, use_mtp);
@@ -3091,7 +3115,7 @@ static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int 
                          xe2::Q4PrefixCache* prefix_cache = nullptr,
                          xe2::Q4LiveSlotState* live_state = nullptr,
                          const xe2::Qwen4VisionContext* vision_ctx = nullptr,
-                         int system_prefix_tokens = 0) {
+                         int system_prefix_tokens = 0, int first_image_pos = -1) {
     // CLI fails closed in run_main if --dflash has sampled top_k outside 1..64.
     // For HTTP requests (io.quiet) where OpenAI clients omit top_k (top_k == 0), fall back cleanly to non-spec decode.
     const bool http_unsupp_topk = io.quiet && sp.temperature > 0.0f && !sp.has_penalties() && (sp.top_k < 1 || sp.top_k > 64);
@@ -3107,7 +3131,8 @@ static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int 
                                          vision_ctx, system_prefix_tokens);
     }
     return run_qwen4_session(engine, prompt, prefill_chunk, max_tokens, mtp_k, stop_on_eos, eos_ids, sp,
-                             dump_logits_path, io, prefix_cache, live_state, vision_ctx, system_prefix_tokens);
+                             dump_logits_path, io, prefix_cache, live_state, vision_ctx, system_prefix_tokens,
+                             first_image_pos);
 }
 
 
@@ -3837,7 +3862,7 @@ static int run_main(int argc, char** original_argv) {
                 }
                 run_qwen4_any(tp_engine, dflash.get(), dflash_k, req.prompt_ids, chunk, req.max_tokens,
                               mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state,
-                              vis_ctx.active() ? &vis_ctx : nullptr, req.system_prefix_tokens);
+                              vis_ctx.active() ? &vis_ctx : nullptr, req.system_prefix_tokens, req.first_image_pos);
                 return st;
             });
         }
@@ -4008,7 +4033,7 @@ static int run_main(int argc, char** original_argv) {
                 }
                 run_qwen4_any(engine, dflash.get(), dflash_k, req.prompt_ids, chunk, req.max_tokens,
                               mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state,
-                              vis_ctx.active() ? &vis_ctx : nullptr, req.system_prefix_tokens);
+                              vis_ctx.active() ? &vis_ctx : nullptr, req.system_prefix_tokens, req.first_image_pos);
                 return st;
             });
         }

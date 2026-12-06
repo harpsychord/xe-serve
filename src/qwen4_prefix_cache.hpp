@@ -51,6 +51,13 @@ struct Q4PrefixEntry {
     std::vector<int32_t> tokens;
     bool has_mtp = false;
     bool has_dflash = false;
+    // True when the capturing run had a vision context active, so gather_host_inputs filled
+    // h_mrope_stage_ for every token and set mrope_step_active_. A text-only run leaves both alone.
+    // Before the first image token compute_mrope_positions assigns pos_t/pos_h/pos_w the plain
+    // sequential index, but the kernel still takes the mrope path, and the two are not proven
+    // bit-identical. Entries therefore live in separate namespaces and find_best requires the flag
+    // to match the restoring request. See tests/test_vision_prefix_cache.py (gate V3).
+    bool mrope_active = false;
     // System-boundary split (Tier2CheckpointPlan) that was in force when this state was computed, 0 when
     // the captured rows were all processed as plain 64-row blocks. Restoring is only bit-exact for a
     // request that groups the GDN rows the same way below the restore point (q4_split_compatible).
@@ -141,9 +148,22 @@ struct Tier2CheckpointPlan {
     bool can_save = false;  // Tier-2 active and this run started on a natural boundary: snapshots are reproducible
     bool tail_on = false;
     int64_t next_ladder = 0;
+    // Upper bound on any snapshot length this plan may store or restore. For a multimodal request this
+    // is the position of the first <|image_pad|> token: state at or before that index was computed
+    // without any vision embedding and is safe to reuse for any image, state at or after it is not.
+    // INT_MAX when the request carries no image. 0 means fail closed (no reusable prefix at all).
+    int vision_limit = std::numeric_limits<int>::max();
 
     static Tier2CheckpointPlan make(const Q4PrefixCache* cache, int n_prompt, int cached_tokens,
-                                    int system_prefix_tokens); // defined below Q4PrefixCache
+                                    int system_prefix_tokens, int first_image_pos = -1);
+
+    // Diagnostic only: XE_TIER2_NO_CAPTURE keeps the forced chunk split but refuses every snapshot.
+    // It separates "the split changed the numerics" from "the capture changed the numerics", which
+    // XE_NO_TIER2_MID cannot do because it disables both at once.
+    static bool captures_disabled() {
+        static const bool v = (std::getenv("XE_TIER2_NO_CAPTURE") != nullptr);
+        return v;
+    }
 
     // End of the chunk that starts at `pos` when the caller's cap allows `max_end`.
     int clamp_chunk_end(int pos, int max_len) const {
@@ -155,7 +175,10 @@ struct Tier2CheckpointPlan {
 
     // Whether the caller's end-of-prompt snapshot is worth storing: always for a request without a
     // system boundary (historical behaviour), otherwise only from a reproducible run onto a boundary.
+    // Never past the vision boundary: a snapshot spanning an image must not be stored.
     bool keep_end_entry(int len) const {
+        if (len > vision_limit) return false;
+        if (captures_disabled()) return false;
         return system_len == 0 || (can_save && q4_natural_boundary(len, system_len));
     }
 
@@ -163,6 +186,8 @@ struct Tier2CheckpointPlan {
     // feed included), or 0. `chunk_cap` is the cap the next chunk would run under.
     int checkpoint_len(int len, int chunk_cap) {
         if (!can_save || len <= 0 || len >= n_prompt) return 0;
+        if (len > vision_limit) return 0;
+        if (captures_disabled()) return 0;
         if (split_at > 0 && len == split_at) return len;
         if (len >= next_ladder) {
             while (next_ladder <= len) next_ladder *= 2;
@@ -280,8 +305,14 @@ public:
 
     // Longest stored entry whose tokens are a strict prefix of `prompt` and that `req_split` (the
     // request's Tier2CheckpointPlan::system_len, 0 when none) may restore bit-exactly.
+    // `max_len` bounds the restorable prefix length. For a multimodal request that is the position of
+    // the first <|image_pad|> token, so only state computed entirely before any vision embedding can
+    // be restored. Pass std::numeric_limits<int>::max() for a text-only request.
+    // `req_mrope` must match the capturing run's mode (Q4PrefixEntry::mrope_active).
     std::shared_ptr<const Q4PrefixEntry> find_best(const std::vector<int>& prompt,
-                                                   bool need_mtp, bool need_dflash, int req_split = 0) {
+                                                   bool need_mtp, bool need_dflash, int req_split = 0,
+                                                   int max_len = std::numeric_limits<int>::max(),
+                                                   bool req_mrope = false) {
         if (!enabled_ || max_bytes_ == 0 || prompt.size() < 2) return nullptr;
         std::lock_guard<std::mutex> lk(mu_);
         std::shared_ptr<Q4PrefixEntry> best;
@@ -289,8 +320,10 @@ public:
         for (auto& e : entries_) {
             if (need_mtp && !e->has_mtp) continue;
             if (need_dflash && !e->has_dflash) continue;
+            if (e->mrope_active != req_mrope) continue;
             const size_t n = e->tokens.size();
             if (n == 0 || n >= prompt.size() || n <= best_len) continue;
+            if ((int)n > max_len) continue;
             if (!q4_split_compatible((int)n, e->split_len, req_split)) continue;
             if (std::memcmp(e->tokens.data(), prompt.data(), n * sizeof(int32_t)) == 0) {
                 best_len = n;
@@ -310,10 +343,11 @@ public:
             record_rejected(*entry);
             return false;
         }
-        // Replace existing entry with identical key (tokens, has_mtp, has_dflash)
+        // Replace existing entry with identical key (tokens, has_mtp, has_dflash, mrope mode)
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
             if (e->has_mtp == entry->has_mtp && e->has_dflash == entry->has_dflash &&
+                e->mrope_active == entry->mrope_active &&
                 e->tokens.size() == entry->tokens.size() &&
                 std::memcmp(e->tokens.data(), entry->tokens.data(), e->tokens.size() * sizeof(int32_t)) == 0) {
                 cur_bytes_ -= e->total_bytes;
@@ -345,9 +379,12 @@ public:
 };
 
 inline Tier2CheckpointPlan Tier2CheckpointPlan::make(const Q4PrefixCache* cache, int n_prompt,
-                                                     int cached_tokens, int system_prefix_tokens) {
+                                                     int cached_tokens, int system_prefix_tokens,
+                                                     int first_image_pos) {
     Tier2CheckpointPlan p;
     p.n_prompt = n_prompt;
+    // Set before every early return so a disabled cache still cannot store past the vision boundary.
+    p.vision_limit = (first_image_pos < 0) ? std::numeric_limits<int>::max() : first_image_pos;
     // XE_NO_TIER2_MID keeps the pre-split numerics and the end-of-prompt-only snapshots of earlier
     // builds (parity A/B switch).
     static const bool disabled = (std::getenv("XE_NO_TIER2_MID") != nullptr);

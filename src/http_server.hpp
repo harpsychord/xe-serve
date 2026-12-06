@@ -33,6 +33,13 @@ struct GenerateRequest {
     // definitions). The engine ends a prefill chunk there so requests sharing the block restore the
     // Tier-2 prefix-cache state at that boundary; 0 = none (raw completions, CLI prompts).
     int system_prefix_tokens = 0;
+    // Index of the first <|image_pad|> token in prompt_ids, or -1 when the request carries no image.
+    // Tier-2 prefix caching may only restore or store state at a prefix that ends at or before this
+    // index: everything up to it was computed without any vision embedding, so it is safe to reuse for
+    // any image, while state at or after one carries that image's embeddings. 0 means the request
+    // declared images but no placeholder could be resolved, which fails closed (no reusable prefix).
+    // See tests/test_vision_prefix_cache.py gate V3.
+    int first_image_pos = -1;
     std::function<void()> on_start;
 };
 

@@ -646,6 +646,9 @@ public:
     void reset_state();
     void set_vision_context(const Qwen4VisionContext& ctx);
     void clear_vision_context();
+    // True while a multimodal context is installed, i.e. gather_host_inputs will fill h_mrope_stage_
+    // and set mrope_step_active_. Used to namespace prefix-cache entries (Q4PrefixEntry::mrope_active).
+    bool vision_context_active() const { return vision_ctx_.active(); }
     size_t rank_snapshot_bytes(int len, bool include_mtp) const;
     size_t prefix_snapshot_bytes(int len, bool include_mtp) const;
     Q4RankSnapshot capture_rank_snapshot(int len, bool include_mtp);
